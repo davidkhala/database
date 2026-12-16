@@ -384,10 +384,68 @@ func parsePartitionMode(getenv func(string) string) (string, error) {
 		return "none", nil
 	}
 	switch mode {
-	case "none", "range", "partition":
+	case "none", "auto", "range", "native":
 		return mode, nil
 	default:
-		return "", fmt.Errorf("invalid MSSQL_PARTITION_MODE %q: must be none, range, or partition", mode)
+		return "", fmt.Errorf("invalid MSSQL_PARTITION_MODE %q: must be none, auto, range, or native", mode)
+	}
+}
+
+func defaultRangeChunkCount(requested, concurrency int) int {
+	if requested > 0 {
+		return requested
+	}
+	chunks := concurrency * 4
+	if chunks < 64 {
+		chunks = 64
+	}
+	return chunks
+}
+
+func resolvePartitionChunks(
+	mode string,
+	tryNative func() ([]queryChunk, string, error),
+	tryRange func() ([]queryChunk, string, string, error),
+) (resolvedMode string, chunks []queryChunk, whereClause string, keyCol string, err error) {
+	switch mode {
+	case "none":
+		return "none", nil, "", "", nil
+	case "native":
+		c, wc, nativeErr := tryNative()
+		if nativeErr != nil {
+			return "none", nil, "", "", nativeErr
+		}
+		if len(c) == 0 {
+			return "none", nil, "", "", errors.New("no non-empty native partitions found")
+		}
+		return "native", c, wc, "", nil
+	case "range":
+		c, key, wc, rangeErr := tryRange()
+		if rangeErr != nil {
+			return "none", nil, "", "", rangeErr
+		}
+		if len(c) == 0 {
+			return "none", nil, "", "", errors.New("no range chunks generated")
+		}
+		return "range", c, wc, key, nil
+	case "auto":
+		c, wc, nativeErr := tryNative()
+		if nativeErr == nil && len(c) > 1 {
+			return "native", c, wc, "", nil
+		}
+		rc, key, rwc, rangeErr := tryRange()
+		if rangeErr == nil && len(rc) > 0 {
+			return "range", rc, rwc, key, nil
+		}
+		if nativeErr != nil && rangeErr != nil {
+			return "none", nil, "", "", fmt.Errorf("native: %v; range: %w", nativeErr, rangeErr)
+		}
+		if rangeErr != nil {
+			return "none", nil, "", "", rangeErr
+		}
+		return "none", nil, "", "", errors.New("no partitions or range chunks available")
+	default:
+		return "none", nil, "", "", fmt.Errorf("unsupported partition mode %q", mode)
 	}
 }
 
@@ -1324,48 +1382,35 @@ func main() {
 		fmt.Printf("exclude_lobs=true | skipped_lob_columns=%d\n", skipped)
 	}
 
-	var chunks []queryChunk
-	var whereClause string
-	switch partitionMode {
+	resolvedMode, chunks, whereClause, keyCol, partErr := resolvePartitionChunks(
+		partitionMode,
+		func() ([]queryChunk, string, error) {
+			chunkCtx, chunkCancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer chunkCancel()
+			return discoverNativePartitionChunks(chunkCtx, db, dbName, tableRef)
+		},
+		func() ([]queryChunk, string, string, error) {
+			targetChunks := defaultRangeChunkCount(partitionChunks, concurrency)
+			chunkCtx, chunkCancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer chunkCancel()
+			return discoverRangeChunks(chunkCtx, db, dbName, tableRef, partitionKey, targetChunks, nolock)
+		},
+	)
+	prefixLabel := ""
+	if partitionMode == "auto" && resolvedMode != "none" {
+		prefixLabel = "auto -> "
+	}
+	switch resolvedMode {
+	case "native":
+		fmt.Printf("%spartition_mode=native | native_partitions=%d\n", prefixLabel, len(chunks))
 	case "range":
-		if partitionChunks == 0 {
-			partitionChunks = concurrency * 4
-			if partitionChunks < 64 {
-				partitionChunks = 64
-			}
-		}
-		chunkCtx, chunkCancel := context.WithTimeout(context.Background(), 30*time.Second)
-		discovered, keyCol, wc, err := discoverRangeChunks(chunkCtx, db, dbName, tableRef, partitionKey, partitionChunks, nolock)
-		chunkCancel()
-		if err != nil || len(discovered) == 0 {
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "warning: range partition discovery failed (%v); falling back to partition_mode=none\n", err)
-			} else {
-				fmt.Fprintf(os.Stderr, "warning: no range chunks generated for %s; falling back to partition_mode=none\n", tableRef)
-			}
-			partitionMode = "none"
-		} else {
-			chunks = discovered
-			whereClause = wc
-			fmt.Printf("partition_key=%s | range_chunks=%d\n", quoteMSSQLIdent(keyCol), len(chunks))
-		}
-	case "partition":
-		chunkCtx, chunkCancel := context.WithTimeout(context.Background(), 30*time.Second)
-		discovered, wc, err := discoverNativePartitionChunks(chunkCtx, db, dbName, tableRef)
-		chunkCancel()
-		if err != nil || len(discovered) == 0 {
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "warning: native partition discovery failed (%v); falling back to partition_mode=none\n", err)
-			} else {
-				fmt.Fprintf(os.Stderr, "warning: no partitions found for %s; falling back to partition_mode=none\n", tableRef)
-			}
-			partitionMode = "none"
-		} else {
-			chunks = discovered
-			whereClause = wc
-			fmt.Printf("partition_chunks=%d\n", len(chunks))
+		fmt.Printf("%spartition_mode=range | partition_key=%s | range_chunks=%d\n", prefixLabel, quoteMSSQLIdent(keyCol), len(chunks))
+	default:
+		if partitionMode != "none" {
+			fmt.Fprintf(os.Stderr, "warning: partition discovery (%s) failed (%v); falling back to partition_mode=none\n", partitionMode, partErr)
 		}
 	}
+	partitionMode = resolvedMode
 	_ = schemaName
 
 	query := buildSelectQuery(tableRef, columnsExpr, whereClause, fetchRows, maxdop, nolock)

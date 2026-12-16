@@ -131,13 +131,15 @@ func TestConfigParsersAndQueryBuilder(t *testing.T) {
 	if m, err := parsePartitionMode(envFromMap(map[string]string{})); err != nil || m != "none" {
 		t.Fatalf("expected default partition mode none, got %q, err=%v", m, err)
 	}
-	for _, valid := range []string{"none", "range", "partition"} {
+	for _, valid := range []string{"none", "auto", "range", "native"} {
 		if m, err := parsePartitionMode(envFromMap(map[string]string{"MSSQL_PARTITION_MODE": valid})); err != nil || m != valid {
 			t.Fatalf("expected partition mode %q, got %q, err=%v", valid, m, err)
 		}
 	}
-	if _, err := parsePartitionMode(envFromMap(map[string]string{"MSSQL_PARTITION_MODE": "rowid"})); err == nil {
-		t.Fatalf("expected error for invalid partition mode")
+	for _, invalid := range []string{"partition", "rowid", "bad"} {
+		if _, err := parsePartitionMode(envFromMap(map[string]string{"MSSQL_PARTITION_MODE": invalid})); err == nil {
+			t.Fatalf("expected error for invalid partition mode %q", invalid)
+		}
 	}
 
 	if b, err := parseBoolEnv(envFromMap(map[string]string{"K": "true"}), "K", false); err != nil || !b {
@@ -156,6 +158,97 @@ func TestConfigParsersAndQueryBuilder(t *testing.T) {
 	qPlain := buildSelectQuery(`[dbo].[EMP]`, "", "", 0, 0, false)
 	if qPlain != `SELECT * FROM [dbo].[EMP]` {
 		t.Fatalf("unexpected plain query: %s", qPlain)
+	}
+}
+
+func TestResolvePartitionChunks(t *testing.T) {
+	twoParts := []queryChunk{{Args: []any{int64(1)}}, {Args: []any{int64(2)}}}
+	onePart := []queryChunk{{Args: []any{int64(1)}}}
+	rangeChunks := []queryChunk{{Args: []any{int64(1), int64(10)}}, {Args: []any{int64(11), int64(20)}}}
+
+	// none invokes neither callback
+	mode, chunks, wc, key, err := resolvePartitionChunks("none",
+		func() ([]queryChunk, string, error) {
+			t.Fatal("tryNative should not be called for none")
+			return nil, "", nil
+		},
+		func() ([]queryChunk, string, string, error) {
+			t.Fatal("tryRange should not be called for none")
+			return nil, "", "", nil
+		},
+	)
+	if err != nil || mode != "none" || len(chunks) != 0 || wc != "" || key != "" {
+		t.Fatalf("unexpected none result: mode=%s chunks=%d wc=%q key=%q err=%v", mode, len(chunks), wc, key, err)
+	}
+
+	// native success & fallback
+	mode, chunks, wc, _, err = resolvePartitionChunks("native",
+		func() ([]queryChunk, string, error) { return twoParts, "$PARTITION.pf(c) = @p1", nil },
+		func() ([]queryChunk, string, string, error) { return nil, "", "", nil },
+	)
+	if err != nil || mode != "native" || len(chunks) != 2 || wc == "" {
+		t.Fatalf("unexpected native success: mode=%s len=%d err=%v", mode, len(chunks), err)
+	}
+	mode, _, _, _, err = resolvePartitionChunks("native",
+		func() ([]queryChunk, string, error) { return nil, "", errors.New("not partitioned") },
+		func() ([]queryChunk, string, string, error) { return rangeChunks, "id", "id BETWEEN @p1 AND @p2", nil },
+	)
+	if err == nil || mode != "none" {
+		t.Fatalf("expected native fallback to none, got mode=%s err=%v", mode, err)
+	}
+
+	// range success & fallback
+	mode, chunks, wc, key, err = resolvePartitionChunks("range",
+		func() ([]queryChunk, string, error) { return nil, "", nil },
+		func() ([]queryChunk, string, string, error) { return rangeChunks, "id", "id BETWEEN @p1 AND @p2", nil },
+	)
+	if err != nil || mode != "range" || len(chunks) != 2 || key != "id" || wc == "" {
+		t.Fatalf("unexpected range success: mode=%s len=%d key=%q err=%v", mode, len(chunks), key, err)
+	}
+	mode, _, _, _, err = resolvePartitionChunks("range",
+		func() ([]queryChunk, string, error) { return nil, "", nil },
+		func() ([]queryChunk, string, string, error) { return nil, "", "", errors.New("no int key") },
+	)
+	if err == nil || mode != "none" {
+		t.Fatalf("expected range fallback to none, got mode=%s err=%v", mode, err)
+	}
+
+	// auto picks native when >= 2 partitions
+	mode, chunks, _, _, err = resolvePartitionChunks("auto",
+		func() ([]queryChunk, string, error) { return twoParts, "$PARTITION.pf(c) = @p1", nil },
+		func() ([]queryChunk, string, string, error) {
+			t.Fatal("tryRange should not be called when native has >= 2 partitions")
+			return nil, "", "", nil
+		},
+	)
+	if err != nil || mode != "native" || len(chunks) != 2 {
+		t.Fatalf("expected auto->native, got mode=%s len=%d err=%v", mode, len(chunks), err)
+	}
+
+	// auto falls through to range when native has <= 1 partition or errors
+	for _, nativeRes := range []struct {
+		c   []queryChunk
+		err error
+	}{
+		{c: onePart, err: nil},
+		{c: nil, err: errors.New("not partitioned")},
+	} {
+		mode, chunks, _, key, err = resolvePartitionChunks("auto",
+			func() ([]queryChunk, string, error) { return nativeRes.c, "$PARTITION.pf(c) = @p1", nativeRes.err },
+			func() ([]queryChunk, string, string, error) { return rangeChunks, "id", "id BETWEEN @p1 AND @p2", nil },
+		)
+		if err != nil || mode != "range" || len(chunks) != 2 || key != "id" {
+			t.Fatalf("expected auto->range, got mode=%s len=%d key=%q err=%v", mode, len(chunks), key, err)
+		}
+	}
+
+	// auto falls back to none when both fail
+	mode, _, _, _, err = resolvePartitionChunks("auto",
+		func() ([]queryChunk, string, error) { return nil, "", errors.New("no partitions") },
+		func() ([]queryChunk, string, string, error) { return nil, "", "", errors.New("no int key") },
+	)
+	if err == nil || mode != "none" {
+		t.Fatalf("expected auto->none on double failure, got mode=%s err=%v", mode, err)
 	}
 }
 

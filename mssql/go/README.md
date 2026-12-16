@@ -51,7 +51,7 @@ MSSQL_PASSWORD='yourStrong(!)Password' MSSQL_DATABASE=AdventureWorks MSSQL_DURAT
 | `MSSQL_DURATION` | `0` (unlimited) | Benchmark duration (e.g. `30s`, `2m`). `0` runs until `SIGINT`/`SIGTERM`. |
 | `MSSQL_FETCH_ROWS` | `0` (unlimited) | Adds `TOP (N)` to each query. |
 | `MSSQL_SCAN_MODE` | `driver` | Row consumption mode: `driver` (direct `driver.Rows.Next`), `sql` (`rows.Next` without `Scan`), or `unbox` (`rows.Scan` into `any`). |
-| `MSSQL_PARTITION_MODE` | `none` | Chunking mode: `none`, `range` (integer key `BETWEEN @p1 AND @p2`), or `partition` (`$PARTITION.pf(col) = @p1`). |
+| `MSSQL_PARTITION_MODE` | `none` | Chunking mode: `none`, `auto` (tries `native` -> `range` -> `none`), `range` (integer key `BETWEEN @p1 AND @p2`), or `native` (`$PARTITION.pf(col) = @p1`). |
 | `MSSQL_PARTITION_KEY` | _(auto-detect)_ | Explicit integer column (`bigint`/`int`/`smallint`/`tinyint`) for `range` mode. |
 | `MSSQL_PARTITION_CHUNKS` | `max(concurrency*4, 64)` | Target number of integer range chunks for `range` mode. |
 | `MSSQL_EXCLUDE_LOBS` | `false` | Excludes `MAX` (`varchar(max)`, `nvarchar(max)`, `varbinary(max)`), `text`, `ntext`, `image`, and `xml` columns. |
