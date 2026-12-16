@@ -847,7 +847,7 @@ ORDER BY p.partition_number`, prefix, prefix, prefix, prefix, prefix, prefix)
 	return chunks, whereClause, nil
 }
 
-func buildSelectQuery(tableRef, columnsExpr, whereClause string, fetchRows, maxdop int, nolock bool) string {
+func buildSelectQuery(tableRef, columnsExpr, whereClause string, fetchRows int, nolock bool) string {
 	cols := "*"
 	if columnsExpr != "" {
 		cols = columnsExpr
@@ -863,9 +863,6 @@ func buildSelectQuery(tableRef, columnsExpr, whereClause string, fetchRows, maxd
 	query := fmt.Sprintf("SELECT %s%s FROM %s%s", topClause, cols, tableRef, nolockHint)
 	if whereClause != "" {
 		query += " WHERE " + whereClause
-	}
-	if maxdop > 0 {
-		query += fmt.Sprintf(" OPTION (MAXDOP %d)", maxdop)
 	}
 	return query
 }
@@ -1267,10 +1264,6 @@ func main() {
 	if err != nil {
 		log.Fatalf("configuration error: %v", err)
 	}
-	maxdop, err := parseNonNegativeIntEnv(os.Getenv, "MSSQL_MAXDOP", 0)
-	if err != nil {
-		log.Fatalf("configuration error: %v", err)
-	}
 	nolock, err := parseBoolEnv(os.Getenv, "MSSQL_NOLOCK", false)
 	if err != nil {
 		log.Fatalf("configuration error: %v", err)
@@ -1339,8 +1332,8 @@ func main() {
 		if dbName == "" {
 			dbName = connCfg.Database
 		}
-		fmt.Printf("driver=%s | target table (from MSSQL_TABLE): %s | packet_size=%d | scan_mode=%s | partition_mode=%s | maxdop=%d | nolock=%t | fetch_rows=%s | concurrency=%d | duration=%s\n",
-			driverName(), tableRef, connCfg.PacketSize, scanMode, partitionMode, maxdop, nolock, fetchRowsLabel, concurrency, durationLabel)
+		fmt.Printf("driver=%s | target table (from MSSQL_TABLE): %s | packet_size=%d | scan_mode=%s | partition_mode=%s | nolock=%t | fetch_rows=%s | concurrency=%d | duration=%s\n",
+			driverName(), tableRef, connCfg.PacketSize, scanMode, partitionMode, nolock, fetchRowsLabel, concurrency, durationLabel)
 	} else {
 		discoverCtx, discoverCancel := context.WithTimeout(context.Background(), 45*time.Second)
 		cand, colCount, err := discoverWidestReadableTable(discoverCtx, db, minDiscoverRows(fetchRows), nolock)
@@ -1352,8 +1345,8 @@ func main() {
 		schemaName = cand.SchemaName
 		tableName = cand.TableName
 		tableRef = quoteMSSQLIdent(cand.SchemaName) + "." + quoteMSSQLIdent(cand.TableName)
-		fmt.Printf("driver=%s | target table (auto-discovered widest): %s | columns=%d | total_width=%d | est_rows=%d | avg_row_len=%d | packet_size=%d | scan_mode=%s | partition_mode=%s | maxdop=%d | nolock=%t | fetch_rows=%s | concurrency=%d | duration=%s\n",
-			driverName(), tableRef, colCount, cand.TotalWidth, cand.EstRows, cand.AvgRowLen, connCfg.PacketSize, scanMode, partitionMode, maxdop, nolock, fetchRowsLabel, concurrency, durationLabel)
+		fmt.Printf("driver=%s | target table (auto-discovered widest): %s | columns=%d | total_width=%d | est_rows=%d | avg_row_len=%d | packet_size=%d | scan_mode=%s | partition_mode=%s | nolock=%t | fetch_rows=%s | concurrency=%d | duration=%s\n",
+			driverName(), tableRef, colCount, cand.TotalWidth, cand.EstRows, cand.AvgRowLen, connCfg.PacketSize, scanMode, partitionMode, nolock, fetchRowsLabel, concurrency, durationLabel)
 	}
 
 	if excludeLobs || partitionMode != "none" {
@@ -1413,7 +1406,7 @@ func main() {
 	partitionMode = resolvedMode
 	_ = schemaName
 
-	query := buildSelectQuery(tableRef, columnsExpr, whereClause, fetchRows, maxdop, nolock)
+	query := buildSelectQuery(tableRef, columnsExpr, whereClause, fetchRows, nolock)
 	fmt.Printf("query: %s\n", query)
 
 	var counters benchCounters

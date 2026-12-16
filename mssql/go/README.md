@@ -55,7 +55,6 @@ MSSQL_PASSWORD='yourStrong(!)Password' MSSQL_DATABASE=AdventureWorks MSSQL_DURAT
 | `MSSQL_PARTITION_KEY` | _(auto-detect)_ | Explicit integer column (`bigint`/`int`/`smallint`/`tinyint`) for `range` mode. |
 | `MSSQL_PARTITION_CHUNKS` | `max(concurrency*4, 64)` | Target number of integer range chunks for `range` mode. |
 | `MSSQL_EXCLUDE_LOBS` | `false` | Excludes `MAX` (`varchar(max)`, `nvarchar(max)`, `varbinary(max)`), `text`, `ntext`, `image`, and `xml` columns. |
-| `MSSQL_MAXDOP` | `0` (disabled) | Adds `OPTION (MAXDOP N)` when `> 0`. |
 | `MSSQL_NOLOCK` | `false` | Adds `WITH (NOLOCK)` table hint when `true`. |
 
 ## Cross-Compilation
