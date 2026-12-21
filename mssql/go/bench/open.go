@@ -1,4 +1,4 @@
-package main
+package bench
 
 import (
 	"database/sql"
@@ -8,14 +8,10 @@ import (
 	"github.com/davidkhala/mssql-go"
 )
 
-func driverName() string {
-	return "go-mssqldb"
-}
-
-// withProgramName sets the DSN "app name", which SQL Server exposes as
+// WithProgramName sets the DSN "app name", which SQL Server exposes as
 // sys.dm_exec_sessions.program_name. Non sqlserver:// DSNs (ADO/ODBC style) and DSNs that
 // already carry an app name are returned untouched.
-func withProgramName(dsn, programName string) (string, error) {
+func WithProgramName(dsn, programName string) (string, error) {
 	if programName == "" || !strings.HasPrefix(strings.ToLower(dsn), "sqlserver://") {
 		return dsn, nil
 	}
@@ -34,12 +30,13 @@ func withProgramName(dsn, programName string) (string, error) {
 	return u.String(), nil
 }
 
-func openMSSQLDB(cfg mssql.ConnConfig, programName string) (*sql.DB, error) {
+// Open builds the DSN for cfg, applies programName and opens a *sql.DB.
+func Open(cfg mssql.ConnConfig, programName string) (*sql.DB, error) {
 	dsn, err := mssql.BuildDSN(cfg)
 	if err != nil {
 		return nil, err
 	}
-	dsn, err = withProgramName(dsn, programName)
+	dsn, err = WithProgramName(dsn, programName)
 	if err != nil {
 		return nil, err
 	}

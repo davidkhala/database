@@ -57,6 +57,16 @@ MSSQL_PASSWORD='yourStrong(!)Password' MSSQL_DATABASE=AdventureWorks MSSQL_DURAT
 | `MSSQL_EXCLUDE_LOBS` | `false` | Excludes `MAX` (`varchar(max)`, `nvarchar(max)`, `varbinary(max)`), `text`, `ntext`, `image`, and `xml` columns. |
 | `MSSQL_NOLOCK` | `false` | Adds `WITH (NOLOCK)` table hint when `true`. |
 
+## Layout
+
+| Path | Description |
+|---|---|
+| `main.go` | CLI entrypoint. Reads `MSSQL_*` environment variables (including `MSSQL_PASSWORD` / `MSSQL_DSN`) and calls the `bench` package. |
+| `bench/` | Reusable benchmark engine: `Open`, `Ping`, `WarmUp` and `Run`, configured through `bench.Options`. It never reads environment variables or secrets, so other programs can import it and supply credentials from any source. |
+| `bash/` | Build and local test wrapper scripts. |
+
+Connection, DSN, identifier and retry helpers live in [`github.com/davidkhala/mssql-go`](https://github.com/davidkhala/mssql-go).
+
 ## Cross-Compilation
 
 ```bash
