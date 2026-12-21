@@ -17,16 +17,14 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
-	"unicode"
+
+	"github.com/davidkhala/mssql-go"
 )
 
 const (
-	defaultConcurrency          = 16
-	defaultMinDiscoverRows      = 10000
-	rowFlushBatch               = 1024
-	defaultConnectTimeout       = 15 * time.Second
-	defaultConnectRetries       = 12
-	defaultConnectRetryInterval = 10 * time.Second
+	defaultConcurrency     = 16
+	defaultMinDiscoverRows = 10000
+	rowFlushBatch          = 1024
 )
 
 type tableCandidate struct {
@@ -36,20 +34,6 @@ type tableCandidate struct {
 	TotalWidth  int64
 	EstRows     int64
 	AvgRowLen   int64
-}
-
-type connConfig struct {
-	DSN                string
-	User               string
-	Password           string
-	Host               string
-	Port               int
-	Instance           string
-	Database           string
-	ReadOnly           bool
-	AppName            string
-	PacketSize         int
-	PacketSizeExplicit bool
 }
 
 type queryChunk struct {
@@ -80,240 +64,6 @@ type workerConfig struct {
 	ChunkSeq *atomic.Uint64
 }
 
-func parseConnConfig(getenv func(string) string) (connConfig, error) {
-	rawPacketSize := strings.TrimSpace(getenv("MSSQL_PACKET_SIZE"))
-	packetSize, err := parsePositiveIntEnv(getenv, "MSSQL_PACKET_SIZE", defaultPacketSize)
-	if err != nil {
-		return connConfig{}, err
-	}
-	if packetSize < minPacketSize || packetSize > maxPacketSize {
-		return connConfig{}, fmt.Errorf("invalid MSSQL_PACKET_SIZE %d: must be between %d and %d", packetSize, minPacketSize, maxPacketSize)
-	}
-
-	readOnly, err := parseBoolEnv(getenv, "MSSQL_READONLY", false)
-	if err != nil {
-		return connConfig{}, err
-	}
-
-	appName := strings.TrimSpace(getenv("MSSQL_APP_NAME"))
-	if appName == "" {
-		appName = defaultAppName
-	}
-
-	cfg := connConfig{
-		ReadOnly:           readOnly,
-		AppName:            appName,
-		PacketSize:         packetSize,
-		PacketSizeExplicit: rawPacketSize != "",
-	}
-
-	if dsn := strings.TrimSpace(getenv("MSSQL_DSN")); dsn != "" {
-		cfg.DSN = dsn
-		return cfg, nil
-	}
-
-	user := strings.TrimSpace(getenv("MSSQL_USER"))
-	password := getenv("MSSQL_PASSWORD")
-	host := strings.TrimSpace(getenv("MSSQL_HOST"))
-	if host == "" {
-		host = "localhost"
-	}
-	instance := strings.TrimSpace(getenv("MSSQL_INSTANCE"))
-	database := strings.TrimSpace(getenv("MSSQL_DATABASE"))
-
-	portStr := strings.TrimSpace(getenv("MSSQL_PORT"))
-	var port int
-	if portStr == "" {
-		if instance == "" {
-			port = 1433
-		}
-	} else {
-		p, err := strconv.Atoi(portStr)
-		if err != nil || p < 1 || p > 65535 {
-			return connConfig{}, fmt.Errorf("invalid MSSQL_PORT %q: must be an integer between 1 and 65535", portStr)
-		}
-		port = p
-	}
-
-	var missing []string
-	if user == "" {
-		missing = append(missing, "MSSQL_USER")
-	}
-	if password == "" {
-		missing = append(missing, "MSSQL_PASSWORD")
-	}
-	if len(missing) > 0 {
-		return connConfig{}, fmt.Errorf("missing required environment variables: %s (or set MSSQL_DSN)", strings.Join(missing, ", "))
-	}
-
-	cfg.User = user
-	cfg.Password = password
-	cfg.Host = host
-	cfg.Port = port
-	cfg.Instance = instance
-	cfg.Database = database
-	return cfg, nil
-}
-
-func quoteMSSQLIdent(ident string) string {
-	return "[" + strings.ReplaceAll(ident, "]", "]]") + "]"
-}
-
-func unquoteMSSQLIdent(ident string) string {
-	s := strings.TrimSpace(ident)
-	if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") && len(s) >= 2 {
-		return strings.ReplaceAll(s[1:len(s)-1], "]]", "]")
-	}
-	if strings.HasPrefix(s, `"`) && strings.HasSuffix(s, `"`) && len(s) >= 2 {
-		return strings.ReplaceAll(s[1:len(s)-1], `""`, `"`)
-	}
-	return s
-}
-
-func splitDotParts(raw string) ([]string, error) {
-	var parts []string
-	var cur strings.Builder
-	inBrackets := false
-	inQuotes := false
-
-	for i := 0; i < len(raw); i++ {
-		ch := raw[i]
-		if inBrackets {
-			cur.WriteByte(ch)
-			if ch == ']' {
-				if i+1 < len(raw) && raw[i+1] == ']' {
-					cur.WriteByte(raw[i+1])
-					i++
-				} else {
-					inBrackets = false
-				}
-			}
-			continue
-		}
-		if inQuotes {
-			cur.WriteByte(ch)
-			if ch == '"' {
-				if i+1 < len(raw) && raw[i+1] == '"' {
-					cur.WriteByte(raw[i+1])
-					i++
-				} else {
-					inQuotes = false
-				}
-			}
-			continue
-		}
-
-		switch ch {
-		case '[':
-			inBrackets = true
-			cur.WriteByte(ch)
-		case '"':
-			inQuotes = true
-			cur.WriteByte(ch)
-		case '.':
-			parts = append(parts, cur.String())
-			cur.Reset()
-		default:
-			cur.WriteByte(ch)
-		}
-	}
-	if inBrackets || inQuotes {
-		return nil, fmt.Errorf("unclosed quoted identifier in %q", raw)
-	}
-	parts = append(parts, cur.String())
-	return parts, nil
-}
-
-func formatIdentPart(raw, envName string) (string, error) {
-	p := strings.TrimSpace(raw)
-	if p == "" {
-		return "", fmt.Errorf("invalid %s %q: empty identifier", envName, raw)
-	}
-	if strings.HasPrefix(p, "[") && strings.HasSuffix(p, "]") && len(p) >= 2 {
-		inner := strings.ReplaceAll(p[1:len(p)-1], "]]", "]")
-		if inner == "" {
-			return "", fmt.Errorf("invalid %s %q: empty bracketed identifier", envName, raw)
-		}
-		return quoteMSSQLIdent(inner), nil
-	}
-	if strings.HasPrefix(p, `"`) && strings.HasSuffix(p, `"`) && len(p) >= 2 {
-		inner := strings.ReplaceAll(p[1:len(p)-1], `""`, `"`)
-		if inner == "" {
-			return "", fmt.Errorf("invalid %s %q: empty quoted identifier", envName, raw)
-		}
-		return quoteMSSQLIdent(inner), nil
-	}
-	for _, r := range p {
-		if unicode.IsSpace(r) {
-			return "", fmt.Errorf("invalid %s %q: unquoted identifier cannot contain whitespace", envName, raw)
-		}
-	}
-	for _, bad := range []string{";", `'`, `"`, "[", "]", "--", "/*", "*/"} {
-		if strings.Contains(p, bad) {
-			return "", fmt.Errorf("invalid %s %q: disallowed token %q", envName, raw, bad)
-		}
-	}
-	return quoteMSSQLIdent(p), nil
-}
-
-func formatTableRef(raw string) (string, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return "", errors.New("MSSQL_TABLE cannot be empty")
-	}
-	parts, err := splitDotParts(trimmed)
-	if err != nil {
-		return "", fmt.Errorf("invalid MSSQL_TABLE %q: %w", raw, err)
-	}
-	if len(parts) > 3 {
-		return "", fmt.Errorf("invalid MSSQL_TABLE %q: expected TABLE, SCHEMA.TABLE, or DATABASE.SCHEMA.TABLE", raw)
-	}
-
-	quoted := make([]string, 0, len(parts))
-	for _, part := range parts {
-		q, err := formatIdentPart(part, "MSSQL_TABLE")
-		if err != nil {
-			return "", err
-		}
-		quoted = append(quoted, q)
-	}
-	return strings.Join(quoted, "."), nil
-}
-
-func parseTableParts(tableRef string) (dbName, schemaName, tableName string) {
-	parts, err := splitDotParts(tableRef)
-	if err != nil {
-		return "", "", unquoteMSSQLIdent(tableRef)
-	}
-	switch len(parts) {
-	case 3:
-		return unquoteMSSQLIdent(parts[0]), unquoteMSSQLIdent(parts[1]), unquoteMSSQLIdent(parts[2])
-	case 2:
-		return "", unquoteMSSQLIdent(parts[0]), unquoteMSSQLIdent(parts[1])
-	default:
-		return "", "", unquoteMSSQLIdent(parts[0])
-	}
-}
-
-func catalogPrefix(dbName string) string {
-	if dbName == "" {
-		return ""
-	}
-	return quoteMSSQLIdent(dbName) + "."
-}
-
-func parsePositiveIntEnv(getenv func(string) string, key string, def int) (int, error) {
-	raw := strings.TrimSpace(getenv(key))
-	if raw == "" {
-		return def, nil
-	}
-	v, err := strconv.Atoi(raw)
-	if err != nil || v <= 0 {
-		return 0, fmt.Errorf("invalid %s %q: must be a positive integer", key, raw)
-	}
-	return v, nil
-}
-
 func parseConcurrencyEnv(getenv func(string) string) (int, bool, error) {
 	raw := strings.TrimSpace(getenv("MSSQL_CONCURRENCY"))
 	if raw == "" {
@@ -324,45 +74,6 @@ func parseConcurrencyEnv(getenv func(string) string) (int, bool, error) {
 		return 0, false, fmt.Errorf("invalid MSSQL_CONCURRENCY %q: must be a positive integer", raw)
 	}
 	return v, true, nil
-}
-
-func parseNonNegativeIntEnv(getenv func(string) string, key string, def int) (int, error) {
-	raw := strings.TrimSpace(getenv(key))
-	if raw == "" {
-		return def, nil
-	}
-	v, err := strconv.Atoi(raw)
-	if err != nil || v < 0 {
-		return 0, fmt.Errorf("invalid %s %q: must be a non-negative integer", key, raw)
-	}
-	return v, nil
-}
-
-func parseDurationEnv(getenv func(string) string, key string, def time.Duration) (time.Duration, error) {
-	raw := strings.TrimSpace(getenv(key))
-	if raw == "" {
-		return def, nil
-	}
-	d, err := time.ParseDuration(raw)
-	if err != nil || d < 0 {
-		return 0, fmt.Errorf("invalid %s %q: must be a non-negative duration (e.g. 0, 30s, 1m)", key, raw)
-	}
-	return d, nil
-}
-
-func parseBoolEnv(getenv func(string) string, key string, def bool) (bool, error) {
-	raw := strings.ToLower(strings.TrimSpace(getenv(key)))
-	if raw == "" {
-		return def, nil
-	}
-	switch raw {
-	case "1", "true", "yes", "on":
-		return true, nil
-	case "0", "false", "no", "off":
-		return false, nil
-	default:
-		return false, fmt.Errorf("invalid %s %q: must be true/false or 1/0", key, raw)
-	}
 }
 
 func parseScanMode(getenv func(string) string) (string, error) {
@@ -569,7 +280,7 @@ func discoverWidestReadableTable(ctx context.Context, db *sql.DB, minRows int, n
 		return tableCandidate{}, 0, fmt.Errorf("failed to query table metadata: %w", err)
 	}
 	for _, cand := range candidates {
-		tableRef := quoteMSSQLIdent(cand.SchemaName) + "." + quoteMSSQLIdent(cand.TableName)
+		tableRef := mssql.QuoteIdent(cand.SchemaName) + "." + mssql.QuoteIdent(cand.TableName)
 		probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		colCount, hasRow, err := probeTableReadable(probeCtx, db, tableRef, nolock)
 		cancel()
@@ -582,76 +293,6 @@ func discoverWidestReadableTable(ctx context.Context, db *sql.DB, minRows int, n
 	}
 
 	return tableCandidate{}, 0, fmt.Errorf("no readable table found with at least %d rows (set MSSQL_TABLE to specify one explicitly)", minRows)
-}
-
-func resolveCurrentSchema(ctx context.Context, db *sql.DB) (string, error) {
-	var schema sql.NullString
-	if err := db.QueryRowContext(ctx, "SELECT SCHEMA_NAME()").Scan(&schema); err != nil {
-		return "", err
-	}
-	s := strings.TrimSpace(schema.String)
-	if s == "" {
-		return "dbo", nil
-	}
-	return s, nil
-}
-
-func queryUserConnectionsLimit(ctx context.Context, db *sql.DB) (int, error) {
-	qCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-
-	var limit sql.NullInt64
-	err := db.QueryRowContext(qCtx, "SELECT CAST(value_in_use AS INT) FROM sys.configurations WHERE name = N'user connections'").Scan(&limit)
-	if err != nil {
-		return 0, err
-	}
-	if !limit.Valid || limit.Int64 <= 0 {
-		return 0, nil
-	}
-	return int(limit.Int64), nil
-}
-
-func resolveNonLobColumns(ctx context.Context, db *sql.DB, dbName, tableRef string) (string, int, error) {
-	prefix := catalogPrefix(dbName)
-	query := fmt.Sprintf(`
-SELECT c.name, ty.name, c.max_length
-FROM %ssys.columns c
-JOIN %ssys.types ty ON ty.user_type_id = c.system_type_id
-WHERE c.object_id = OBJECT_ID(@p1)
-ORDER BY c.column_id`, prefix, prefix)
-
-	rows, err := db.QueryContext(ctx, query, tableRef)
-	if err != nil {
-		return "", 0, err
-	}
-	defer rows.Close()
-
-	var cols []string
-	var skipped int
-	for rows.Next() {
-		var colName, typeName string
-		var maxLength int16
-		if err := rows.Scan(&colName, &typeName, &maxLength); err != nil {
-			return "", 0, err
-		}
-		if maxLength < 0 {
-			skipped++
-			continue
-		}
-		switch strings.ToLower(strings.TrimSpace(typeName)) {
-		case "text", "ntext", "image", "xml":
-			skipped++
-		default:
-			cols = append(cols, quoteMSSQLIdent(colName))
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return "", 0, err
-	}
-	if len(cols) == 0 {
-		return "", skipped, fmt.Errorf("table %s has no non-LOB columns", tableRef)
-	}
-	return strings.Join(cols, ", "), skipped, nil
 }
 
 func splitIntRange(minVal, maxVal int64, numChunks int) []queryChunk {
@@ -706,7 +347,7 @@ func isIntegerMSSQLType(typeName string) bool {
 }
 
 func validateRangeKeyColumn(ctx context.Context, db *sql.DB, dbName, tableRef, colName string) (string, error) {
-	prefix := catalogPrefix(dbName)
+	prefix := mssql.CatalogPrefix(dbName)
 	query := fmt.Sprintf(`
 SELECT c.name, ty.name
 FROM %ssys.columns c
@@ -728,7 +369,7 @@ WHERE c.object_id = OBJECT_ID(@p1)
 }
 
 func discoverRangeKeyColumn(ctx context.Context, db *sql.DB, dbName, tableRef string) (string, error) {
-	prefix := catalogPrefix(dbName)
+	prefix := mssql.CatalogPrefix(dbName)
 	query := fmt.Sprintf(`
 SELECT TOP (1) c.name
 FROM %ssys.indexes i
@@ -764,7 +405,7 @@ func discoverRangeChunks(ctx context.Context, db *sql.DB, dbName, tableRef, expl
 	var keyCol string
 	var err error
 	if explicitKey != "" {
-		keyCol, err = validateRangeKeyColumn(ctx, db, dbName, tableRef, unquoteMSSQLIdent(explicitKey))
+		keyCol, err = validateRangeKeyColumn(ctx, db, dbName, tableRef, mssql.UnquoteIdent(explicitKey))
 	} else {
 		keyCol, err = discoverRangeKeyColumn(ctx, db, dbName, tableRef)
 	}
@@ -772,7 +413,7 @@ func discoverRangeChunks(ctx context.Context, db *sql.DB, dbName, tableRef, expl
 		return nil, "", "", err
 	}
 
-	quotedKey := quoteMSSQLIdent(keyCol)
+	quotedKey := mssql.QuoteIdent(keyCol)
 	nolockHint := ""
 	if nolock {
 		nolockHint = " WITH (NOLOCK)"
@@ -793,7 +434,7 @@ func discoverRangeChunks(ctx context.Context, db *sql.DB, dbName, tableRef, expl
 }
 
 func discoverNativePartitionChunks(ctx context.Context, db *sql.DB, dbName, tableRef string) ([]queryChunk, string, error) {
-	prefix := catalogPrefix(dbName)
+	prefix := mssql.CatalogPrefix(dbName)
 	query := fmt.Sprintf(`
 SELECT pf.name AS pf_name,
        c.name AS part_col,
@@ -843,7 +484,7 @@ ORDER BY p.partition_number`, prefix, prefix, prefix, prefix, prefix, prefix)
 		return nil, "", fmt.Errorf("table %s is not partitioned or has no non-empty partitions", tableRef)
 	}
 
-	whereClause := fmt.Sprintf("%s$PARTITION.%s(%s) = @p1", prefix, quoteMSSQLIdent(pfName), quoteMSSQLIdent(partCol))
+	whereClause := fmt.Sprintf("%s$PARTITION.%s(%s) = @p1", prefix, mssql.QuoteIdent(pfName), mssql.QuoteIdent(partCol))
 	return chunks, whereClause, nil
 }
 
@@ -1118,78 +759,9 @@ func parseCLIOptions(args []string) (cliOptions, error) {
 	return opts, nil
 }
 
-type retryConfig struct {
-	Timeout  time.Duration
-	Retries  int
-	Interval time.Duration
-}
-
-func parseRetryConfig(getenv func(string) string) (retryConfig, error) {
-	timeout, err := parseDurationEnv(getenv, "MSSQL_CONNECT_TIMEOUT", defaultConnectTimeout)
-	if err != nil {
-		return retryConfig{}, err
-	}
-	if timeout <= 0 {
-		return retryConfig{}, fmt.Errorf("invalid MSSQL_CONNECT_TIMEOUT %q: must be a positive duration", getenv("MSSQL_CONNECT_TIMEOUT"))
-	}
-	retries, err := parseNonNegativeIntEnv(getenv, "MSSQL_CONNECT_RETRIES", defaultConnectRetries)
-	if err != nil {
-		return retryConfig{}, err
-	}
-	interval, err := parseDurationEnv(getenv, "MSSQL_CONNECT_RETRY_INTERVAL", defaultConnectRetryInterval)
-	if err != nil {
-		return retryConfig{}, err
-	}
-	return retryConfig{
-		Timeout:  timeout,
-		Retries:  retries,
-		Interval: interval,
-	}, nil
-}
-
-func retryConnect(
-	ctx context.Context,
-	cfg retryConfig,
-	attemptFn func(context.Context) error,
-	onRetry func(attempt, maxAttempts int, err error, wait time.Duration),
-) error {
-	maxAttempts := cfg.Retries + 1
-	if maxAttempts < 1 {
-		maxAttempts = 1
-	}
-
-	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		attemptCtx, cancel := context.WithTimeout(ctx, cfg.Timeout)
-		err := attemptFn(attemptCtx)
-		cancel()
-		if err == nil {
-			return nil
-		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if attempt == maxAttempts {
-			return fmt.Errorf("failed after %d attempt(s): %w", maxAttempts, err)
-		}
-		if onRetry != nil {
-			onRetry(attempt, maxAttempts, err, cfg.Interval)
-		}
-		if cfg.Interval > 0 {
-			timer := time.NewTimer(cfg.Interval)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return ctx.Err()
-			case <-timer.C:
-			}
-		}
-	}
-	return nil
-}
-
-func runPing(ctx context.Context, db *sql.DB, cfg retryConfig) (time.Duration, error) {
+func runPing(ctx context.Context, db *sql.DB, cfg mssql.RetryConfig) (time.Duration, error) {
 	start := time.Now()
-	err := retryConnect(ctx, cfg, func(attemptCtx context.Context) error {
+	err := mssql.RetryConnect(ctx, cfg, func(attemptCtx context.Context) error {
 		return db.PingContext(attemptCtx)
 	}, func(attempt, maxAttempts int, err error, wait time.Duration) {
 		fmt.Fprintf(os.Stderr, "ping attempt %d/%d failed (%v); retrying in %s...\n", attempt, maxAttempts, err, wait)
@@ -1208,20 +780,22 @@ func main() {
 		os.Exit(2)
 	}
 
-	connCfg, err := parseConnConfig(os.Getenv)
+	connCfg, err := mssql.ParseConnConfig(os.Getenv)
 	if err != nil {
 		log.Fatalf("configuration error: %v", err)
 	}
-	retryCfg, err := parseRetryConfig(os.Getenv)
+	retryCfg, err := mssql.ParseRetryConfig(os.Getenv)
 	if err != nil {
 		log.Fatalf("configuration error: %v", err)
 	}
+	// Sent as the connection's "app name"; read server-side from sys.dm_exec_sessions.program_name.
+	programName := strings.TrimSpace(os.Getenv("MSSQL_PROGRAM_NAME"))
 
 	if opts.Ping {
 		pingSigCtx, pingStop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer pingStop()
 
-		pingDB, err := openMSSQLDB(connCfg)
+		pingDB, err := openMSSQLDB(connCfg, programName)
 		if err != nil {
 			log.Fatalf("failed to open mssql connection: %v", err)
 		}
@@ -1239,11 +813,11 @@ func main() {
 	if err != nil {
 		log.Fatalf("configuration error: %v", err)
 	}
-	duration, err := parseDurationEnv(os.Getenv, "MSSQL_DURATION", 0)
+	duration, err := mssql.ParseDurationEnv(os.Getenv, "MSSQL_DURATION", 0)
 	if err != nil {
 		log.Fatalf("configuration error: %v", err)
 	}
-	fetchRows, err := parseNonNegativeIntEnv(os.Getenv, "MSSQL_FETCH_ROWS", 0)
+	fetchRows, err := mssql.ParseNonNegativeIntEnv(os.Getenv, "MSSQL_FETCH_ROWS", 0)
 	if err != nil {
 		log.Fatalf("configuration error: %v", err)
 	}
@@ -1256,15 +830,15 @@ func main() {
 		log.Fatalf("configuration error: %v", err)
 	}
 	partitionKey := strings.TrimSpace(os.Getenv("MSSQL_PARTITION_KEY"))
-	partitionChunks, err := parsePositiveIntEnv(os.Getenv, "MSSQL_PARTITION_CHUNKS", 0)
+	partitionChunks, err := mssql.ParsePositiveIntEnv(os.Getenv, "MSSQL_PARTITION_CHUNKS", 0)
 	if err != nil {
 		log.Fatalf("configuration error: %v", err)
 	}
-	excludeLobs, err := parseBoolEnv(os.Getenv, "MSSQL_EXCLUDE_LOBS", false)
+	excludeLobs, err := mssql.ParseBoolEnv(os.Getenv, "MSSQL_EXCLUDE_LOBS", false)
 	if err != nil {
 		log.Fatalf("configuration error: %v", err)
 	}
-	nolock, err := parseBoolEnv(os.Getenv, "MSSQL_NOLOCK", false)
+	nolock, err := mssql.ParseBoolEnv(os.Getenv, "MSSQL_NOLOCK", false)
 	if err != nil {
 		log.Fatalf("configuration error: %v", err)
 	}
@@ -1272,7 +846,7 @@ func main() {
 	rawTable := strings.TrimSpace(os.Getenv("MSSQL_TABLE"))
 	var tableRef string
 	if rawTable != "" {
-		tableRef, err = formatTableRef(rawTable)
+		tableRef, err = mssql.FormatTableRef(rawTable, "MSSQL_TABLE")
 		if err != nil {
 			log.Fatalf("configuration error: %v", err)
 		}
@@ -1281,7 +855,7 @@ func main() {
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	db, err := openMSSQLDB(connCfg)
+	db, err := openMSSQLDB(connCfg, programName)
 	if err != nil {
 		log.Fatalf("failed to open mssql connection: %v", err)
 	}
@@ -1291,7 +865,7 @@ func main() {
 
 	// Warm up with a pooled connection rather than db.PingContext, retrying to
 	// allow auto-paused databases (e.g. Azure SQL Serverless) time to resume.
-	warmErr := retryConnect(sigCtx, retryCfg, func(attemptCtx context.Context) error {
+	warmErr := mssql.RetryConnect(sigCtx, retryCfg, func(attemptCtx context.Context) error {
 		conn, dialErr := db.Conn(attemptCtx)
 		if dialErr != nil {
 			return dialErr
@@ -1305,7 +879,7 @@ func main() {
 	}
 
 	if !concurrencyExplicit {
-		limit, limitErr := queryUserConnectionsLimit(sigCtx, db)
+		limit, limitErr := mssql.QueryUserConnectionsLimit(sigCtx, db)
 		if limitErr != nil {
 			fmt.Fprintf(os.Stderr, "warning: failed to query user connections (%v); falling back to default concurrency=%d\n", limitErr, defaultConcurrency)
 		} else if limit > 0 && limit < defaultConcurrency {
@@ -1328,7 +902,7 @@ func main() {
 
 	var dbName, schemaName, tableName string
 	if tableRef != "" {
-		dbName, schemaName, tableName = parseTableParts(tableRef)
+		dbName, schemaName, tableName = mssql.ParseTableParts(tableRef)
 		if dbName == "" {
 			dbName = connCfg.Database
 		}
@@ -1344,7 +918,7 @@ func main() {
 		dbName = connCfg.Database
 		schemaName = cand.SchemaName
 		tableName = cand.TableName
-		tableRef = quoteMSSQLIdent(cand.SchemaName) + "." + quoteMSSQLIdent(cand.TableName)
+		tableRef = mssql.QuoteIdent(cand.SchemaName) + "." + mssql.QuoteIdent(cand.TableName)
 		fmt.Printf("driver=%s | target table (auto-discovered widest): %s | columns=%d | total_width=%d | est_rows=%d | avg_row_len=%d | packet_size=%d | scan_mode=%s | partition_mode=%s | nolock=%t | fetch_rows=%s | concurrency=%d | duration=%s\n",
 			driverName(), tableRef, colCount, cand.TotalWidth, cand.EstRows, cand.AvgRowLen, connCfg.PacketSize, scanMode, partitionMode, nolock, fetchRowsLabel, concurrency, durationLabel)
 	}
@@ -1352,7 +926,7 @@ func main() {
 	if excludeLobs || partitionMode != "none" {
 		if schemaName == "" {
 			metaCtx, metaCancel := context.WithTimeout(context.Background(), 10*time.Second)
-			resolvedSchema, err := resolveCurrentSchema(metaCtx, db)
+			resolvedSchema, err := mssql.ResolveCurrentSchema(metaCtx, db)
 			metaCancel()
 			if err != nil {
 				schemaName = "dbo"
@@ -1366,7 +940,7 @@ func main() {
 	var columnsExpr string
 	if excludeLobs {
 		colCtx, colCancel := context.WithTimeout(context.Background(), 15*time.Second)
-		nonLobCols, skipped, err := resolveNonLobColumns(colCtx, db, dbName, tableRef)
+		nonLobCols, skipped, err := mssql.ResolveNonLobColumns(colCtx, db, dbName, tableRef)
 		colCancel()
 		if err != nil {
 			log.Fatalf("failed to resolve non-LOB columns: %v", err)
@@ -1397,7 +971,7 @@ func main() {
 	case "native":
 		fmt.Printf("%spartition_mode=native | native_partitions=%d\n", prefixLabel, len(chunks))
 	case "range":
-		fmt.Printf("%spartition_mode=range | partition_key=%s | range_chunks=%d\n", prefixLabel, quoteMSSQLIdent(keyCol), len(chunks))
+		fmt.Printf("%spartition_mode=range | partition_key=%s | range_chunks=%d\n", prefixLabel, mssql.QuoteIdent(keyCol), len(chunks))
 	default:
 		if partitionMode != "none" {
 			fmt.Fprintf(os.Stderr, "warning: partition discovery (%s) failed (%v); falling back to partition_mode=none\n", partitionMode, partErr)

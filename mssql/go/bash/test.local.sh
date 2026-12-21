@@ -10,6 +10,7 @@ export MSSQL_USER="${MSSQL_USER:-CloudSA7b5eda98}"
 export MSSQL_PASSWORD="${MSSQL_PASSWORD:-}"
 export MSSQL_DATABASE="${MSSQL_DATABASE:-mssql}"
 # export MSSQL_TABLE="${MSSQL_TABLE:-dbo.MyTable}"
+export MSSQL_PROGRAM_NAME="${MSSQL_PROGRAM_NAME:-mssql-bench}" # server side: sys.dm_exec_sessions.program_name
 
 
 # Optional overrides:

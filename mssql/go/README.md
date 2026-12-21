@@ -37,7 +37,7 @@ MSSQL_PASSWORD='yourStrong(!)Password' MSSQL_DATABASE=AdventureWorks MSSQL_DURAT
 | `MSSQL_PASSWORD` | _(required unless `MSSQL_DSN`)_ | Login password. |
 | `MSSQL_DATABASE` | _(empty)_ | Target database name. |
 | `MSSQL_READONLY` | `false` | Sets `applicationintent=ReadOnly`. |
-| `MSSQL_APP_NAME` | `mssql-bench` | Application name reported to SQL Server. |
+| `MSSQL_PROGRAM_NAME` | _(empty)_ | Sent as the connection's `app name`; SQL Server exposes it as `sys.dm_exec_sessions.program_name`. Not set when empty. `bash/test.local.sh` defaults it to `mssql-bench`. |
 | `MSSQL_PACKET_SIZE` | `16383` | TDS packet size (`512..32767`). Note: `TrustServerCertificate=true` is enabled by default, and SQL Server TLS caps packet size at `16383`. |
 | `MSSQL_CONNECT_TIMEOUT` | `15s` | Per-attempt timeout for initial connection / `-ping`. |
 | `MSSQL_CONNECT_RETRIES` | `12` | Number of retries after an initial connection failure (helpful for Azure SQL Serverless cold start). |
