@@ -3,7 +3,7 @@ module github.com/davidkhala/database/mssql/go
 go 1.26
 
 require (
-	github.com/davidkhala/mssql-go v0.1.0
+	github.com/davidkhala/mssql-go v0.1.1
 	github.com/microsoft/go-mssqldb v1.12.0 // indirect
 )
 
