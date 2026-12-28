@@ -55,8 +55,7 @@ func parseConcurrencyEnv(getenv func(string) string) (int, bool, error) {
 // parseBenchOptions reads the benchmark settings from MSSQL_* environment variables.
 func parseBenchOptions(getenv func(string) string, connCfg mssql.ConnConfig) (bench.Options, error) {
 	opts := bench.Options{
-		Database:   connCfg.Database,
-		PacketSize: connCfg.PacketSize,
+		Database: connCfg.Database,
 	}
 	var err error
 
@@ -150,7 +149,15 @@ func main() {
 		log.Fatalf("failed to connect to mssql database: %v", err)
 	}
 
-	if _, err := bench.Run(sigCtx, db, opts, os.Stdout, os.Stderr); err != nil {
+	fmt.Printf("packet_size=%d\n", connCfg.PacketSize)
+	summary, err := bench.Run(sigCtx, db, opts, os.Stdout, os.Stderr)
+	if err != nil {
 		log.Fatalf("%v", err)
+	}
+	if summary.Errors > 0 {
+		fmt.Fprintf(os.Stderr, "benchmark finished with %d errors\n", summary.Errors)
+		db.Close()
+		stop()
+		os.Exit(1)
 	}
 }

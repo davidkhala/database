@@ -40,7 +40,7 @@ func TestParseBenchOptionsValues(t *testing.T) {
 	}
 	if opts.Concurrency != 4 || !opts.ConcurrencyExplicit || opts.Duration.String() != "30s" || opts.FetchRows != 100 ||
 		opts.ScanMode != "unbox" || opts.PartitionMode != "range" || opts.PartitionKey != "id" || opts.PartitionChunks != 8 ||
-		!opts.ExcludeLobs || !opts.NoLock || opts.Table != "[dbo].[T]" || opts.Database != "appdb" || opts.PacketSize != 16383 {
+		!opts.ExcludeLobs || !opts.NoLock || opts.Table != "[dbo].[T]" || opts.Database != "appdb" {
 		t.Fatalf("unexpected options: %+v", opts)
 	}
 }

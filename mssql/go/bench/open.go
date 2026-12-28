@@ -2,6 +2,7 @@ package bench
 
 import (
 	"database/sql"
+	"errors"
 	"net/url"
 	"strings"
 
@@ -17,7 +18,8 @@ func WithProgramName(dsn, programName string) (string, error) {
 	}
 	u, err := url.Parse(dsn)
 	if err != nil {
-		return "", err
+		// url.Parse errors embed the full URL, including the password, so they must not be returned.
+		return "", errors.New("invalid DSN: not a valid sqlserver:// URL")
 	}
 	q := u.Query()
 	for k := range q {

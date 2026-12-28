@@ -171,7 +171,7 @@ ORDER BY CASE WHEN i.type = 1 THEN 0 ELSE 1 END,
 	var colName string
 	if err := db.QueryRowContext(ctx, query, tableRef).Scan(&colName); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return "", fmt.Errorf("no leading integer index key column found on %s (set MSSQL_PARTITION_KEY explicitly)", tableRef)
+			return "", fmt.Errorf("no leading integer index key column found on %s (specify a partition key explicitly)", tableRef)
 		}
 		return "", err
 	}

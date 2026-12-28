@@ -57,6 +57,10 @@ MSSQL_PASSWORD='yourStrong(!)Password' MSSQL_DATABASE=AdventureWorks MSSQL_DURAT
 | `MSSQL_EXCLUDE_LOBS` | `false` | Excludes `MAX` (`varchar(max)`, `nvarchar(max)`, `varbinary(max)`), `text`, `ntext`, `image`, and `xml` columns. |
 | `MSSQL_NOLOCK` | `false` | Adds `WITH (NOLOCK)` table hint when `true`. |
 
+## Exit Status
+
+The process exits with `0` when the run finishes with no query errors, and `1` when `total_errors` in the final `summary` line is greater than zero or a configuration or connection error stops it.
+
 ## Layout
 
 | Path | Description |

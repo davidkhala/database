@@ -151,5 +151,5 @@ func discoverWidestReadableTable(ctx context.Context, db *sql.DB, minRows int, n
 		}
 	}
 
-	return tableCandidate{}, 0, fmt.Errorf("no readable table found with at least %d rows (set MSSQL_TABLE to specify one explicitly)", minRows)
+	return tableCandidate{}, 0, fmt.Errorf("no readable table found with at least %d rows (specify a table explicitly)", minRows)
 }

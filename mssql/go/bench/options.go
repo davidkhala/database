@@ -67,8 +67,6 @@ type Options struct {
 	Table string
 	// Database is the catalog used for metadata lookups when Table has no database part.
 	Database string
-	// PacketSize is only used for the log line.
-	PacketSize int
 
 	// Concurrency is the number of workers / pooled connections. Zero means DefaultConcurrency.
 	Concurrency int

@@ -85,8 +85,8 @@ func Run(ctx context.Context, db *sql.DB, opts Options, out, errW io.Writer) (Su
 		if parsedDB != "" {
 			dbName = parsedDB
 		}
-		fmt.Fprintf(out, "driver=%s | target table (from MSSQL_TABLE): %s | packet_size=%d | scan_mode=%s | partition_mode=%s | nolock=%t | fetch_rows=%s | concurrency=%d | duration=%s\n",
-			DriverName, tableRef, opts.PacketSize, opts.ScanMode, opts.PartitionMode, opts.NoLock, fetchRowsLabel, concurrency, durationLabel)
+		fmt.Fprintf(out, "driver=%s | target table (explicit): %s | scan_mode=%s | partition_mode=%s | nolock=%t | fetch_rows=%s | concurrency=%d | duration=%s\n",
+			DriverName, tableRef, opts.ScanMode, opts.PartitionMode, opts.NoLock, fetchRowsLabel, concurrency, durationLabel)
 	} else {
 		discoverCtx, discoverCancel := context.WithTimeout(ctx, 45*time.Second)
 		cand, colCount, err := discoverWidestReadableTable(discoverCtx, db, minDiscoverRows(opts.FetchRows), opts.NoLock)
@@ -95,8 +95,8 @@ func Run(ctx context.Context, db *sql.DB, opts Options, out, errW io.Writer) (Su
 			return Summary{}, fmt.Errorf("auto-discovery error: %w", err)
 		}
 		tableRef = mssql.QuoteIdent(cand.SchemaName) + "." + mssql.QuoteIdent(cand.TableName)
-		fmt.Fprintf(out, "driver=%s | target table (auto-discovered widest): %s | columns=%d | total_width=%d | est_rows=%d | avg_row_len=%d | packet_size=%d | scan_mode=%s | partition_mode=%s | nolock=%t | fetch_rows=%s | concurrency=%d | duration=%s\n",
-			DriverName, tableRef, colCount, cand.TotalWidth, cand.EstRows, cand.AvgRowLen, opts.PacketSize, opts.ScanMode, opts.PartitionMode, opts.NoLock, fetchRowsLabel, concurrency, durationLabel)
+		fmt.Fprintf(out, "driver=%s | target table (auto-discovered widest): %s | columns=%d | total_width=%d | est_rows=%d | avg_row_len=%d | scan_mode=%s | partition_mode=%s | nolock=%t | fetch_rows=%s | concurrency=%d | duration=%s\n",
+			DriverName, tableRef, colCount, cand.TotalWidth, cand.EstRows, cand.AvgRowLen, opts.ScanMode, opts.PartitionMode, opts.NoLock, fetchRowsLabel, concurrency, durationLabel)
 	}
 
 	var columnsExpr string

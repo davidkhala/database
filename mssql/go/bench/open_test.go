@@ -2,6 +2,7 @@ package bench
 
 import (
 	"net/url"
+	"strings"
 	"testing"
 )
 
@@ -35,5 +36,15 @@ func TestWithProgramName(t *testing.T) {
 	got, err = WithProgramName(in, "mssql-bench")
 	if err != nil || got != in {
 		t.Fatalf("expected untouched %q, got %q (err=%v)", in, got, err)
+	}
+}
+
+func TestWithProgramNameErrorDoesNotLeakPassword(t *testing.T) {
+	_, err := WithProgramName("sqlserver://sa:SuperSecret@host:notaport", "mssql-bench")
+	if err == nil {
+		t.Fatalf("expected an error for an invalid URL")
+	}
+	if strings.Contains(err.Error(), "SuperSecret") {
+		t.Fatalf("error leaks the password: %v", err)
 	}
 }
